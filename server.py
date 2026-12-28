@@ -11,7 +11,48 @@ from mcp.server.fastmcp import FastMCP
 
 RUFF_PATH = Path(__file__).parent / ".venv" / "bin" / "ruff"
 
+# Directories the tools may access, separated like PATH (":" or ";" on Windows).
+ROOTS = [
+    Path(os.path.realpath(os.path.expanduser(root)))
+    for root in os.environ.get("MCP_FS_ROOTS", "").split(os.pathsep)
+    if root
+]
+
+# Shell commands can't be confined to ROOTS, so they have to be enabled explicitly.
+ALLOW_SHELL = os.environ.get("MCP_FS_ALLOW_SHELL", "").lower() in ("1", "true")
+
 mcp = FastMCP("FileSystem")
+
+
+def _in_roots(path: str) -> bool:
+    """Check that path is inside the allowed roots after following symlinks."""
+    real_path = Path(os.path.realpath(path))
+    return any(real_path.is_relative_to(root) for root in ROOTS)
+
+
+def _confine(path: str) -> str:
+    """Return path unchanged if it's inside the allowed roots, raise otherwise."""
+    if not ROOTS:
+        raise PermissionError(
+            "No accessible directories configured. Set the MCP_FS_ROOTS "
+            "environment variable of the server (see README.md)."
+        )
+    if not _in_roots(path):
+        roots = ", ".join(map(str, ROOTS))
+        raise PermissionError(f"{path} is outside of allowed directories: {roots}")
+    return path
+
+
+def _confine_entry(path: str) -> str:
+    """Like _confine, for operations that remove or replace the path itself.
+
+    These act on a symlink and not on its target, so the directory that contains
+    the link must be inside the roots too.
+    """
+    _confine(path)
+    if os.path.islink(path):
+        _confine(os.path.dirname(path) or ".")
+    return path
 
 
 @mcp.tool()
@@ -21,7 +62,7 @@ def ls(path: str) -> list[str]:
     :param path: Path to the directory. Can be relative to current working
                  directory (see cd tool).
     """
-    return os.listdir(path)
+    return os.listdir(_confine(path))
 
 
 @mcp.tool()
@@ -32,7 +73,7 @@ def cd(path: str) -> None:
                  directory. Supports home directory expansion (~/path).
     """
     expanded_path = os.path.expanduser(path)
-    os.chdir(expanded_path)
+    os.chdir(_confine(expanded_path))
 
 
 @mcp.tool()
@@ -41,7 +82,7 @@ def read_file(path: str) -> str:
 
     :param path: Path to the file. Can be relative (see cd tool).
     """
-    with open(path, "rt", encoding="utf-8") as f:
+    with open(_confine(path), "rt", encoding="utf-8") as f:
         return f.read()
 
 
@@ -52,7 +93,7 @@ def write_file(path: str, content: str) -> None:
     :param path: Path to the file. Can be relative (see cd tool).
     :param content: Content to write to the file.
     """
-    with open(path, "wt", encoding="utf-8") as f:
+    with open(_confine(path), "wt", encoding="utf-8") as f:
         f.write(content)
 
 
@@ -66,7 +107,7 @@ def edit_file(path: str, changes: List[Tuple[str, str]]) -> None:
     Ideally, try to replace entire lines to avoid partial matches. Including
     a few lines of context in the search text helps to ensure the right match.
     """
-    with open(path, "rt", encoding="utf-8") as f:
+    with open(_confine(path), "rt", encoding="utf-8") as f:
         content = f.read()
 
     for search, replace in changes:
@@ -75,7 +116,7 @@ def edit_file(path: str, changes: List[Tuple[str, str]]) -> None:
         if old_content == content:
             raise ValueError(f"Search text not found in file:\n\n{search}")
 
-    with open(path, "wt", encoding="utf-8") as f:
+    with open(_confine(path), "wt", encoding="utf-8") as f:
         f.write(content)
 
 
@@ -86,7 +127,7 @@ def summary(path: str) -> List[str]:
     :param path: Path to file to summarize. Supports .py and .md files.
     :returns: List of important lines (headers for md, functions/classes for py)
     """
-    with open(path, "rt", encoding="utf-8") as f:
+    with open(_confine(path), "rt", encoding="utf-8") as f:
         content = f.read()
 
     if path.endswith(".md"):
@@ -111,7 +152,7 @@ def mkdir(path: str) -> None:
 
     :param path: Directory path to create. Can be relative.
     """
-    os.makedirs(path, exist_ok=True)
+    os.makedirs(_confine(path), exist_ok=True)
 
 
 @mcp.tool()
@@ -120,6 +161,7 @@ def rm(path: str) -> None:
 
     :param path: Path to remove. Can be relative.
     """
+    _confine_entry(path)
     if os.path.isdir(path):
         os.rmdir(path)  # Will fail if not empty
     else:
@@ -132,19 +174,25 @@ def rmdir(path: str) -> None:
 
     :param path: Directory to remove. Can be relative.
     """
-    shutil.rmtree(path)
+    shutil.rmtree(_confine_entry(path))
 
 
 @mcp.tool()
 def cp(src: str, dst: str) -> None:
-    """Copy file or directory.
+    """Copy file or directory. Symlinks inside directories are copied as links.
 
     :param src: Source path. Can be relative.
     :param dst: Destination path. Can be relative.
     """
+    _confine(src)
+    _confine(dst)
     if os.path.isdir(src):
-        shutil.copytree(src, dst)
+        # Following symlinks could copy in content from outside of the roots.
+        shutil.copytree(src, dst, symlinks=True)
     else:
+        if os.path.isdir(dst):
+            # The file that will be written might be a symlink, so check it too.
+            dst = _confine(os.path.join(dst, os.path.basename(src)))
         shutil.copy2(src, dst)
 
 
@@ -155,7 +203,7 @@ def mv(src: str, dst: str) -> None:
     :param src: Source path. Can be relative.
     :param dst: Destination path. Can be relative.
     """
-    shutil.move(src, dst)
+    shutil.move(_confine_entry(src), _confine_entry(dst))
 
 
 @mcp.tool()
@@ -166,6 +214,7 @@ def grep(pattern: str, path: str) -> List[str]:
     :param path: Path to file or directory. If directory, searches recursively.
     :returns: List of matches in format "filename:line_number:matched_line"
     """
+    _confine(path)
     results = []
     pattern = re.compile(pattern)
 
@@ -183,7 +232,9 @@ def grep(pattern: str, path: str) -> List[str]:
     else:
         for root, _, files in os.walk(path):
             for file in files:
-                search_file(os.path.join(root, file))
+                filepath = os.path.join(root, file)
+                if _in_roots(filepath):  # Skip symlinks that lead outside
+                    search_file(filepath)
 
     return results
 
@@ -212,7 +263,7 @@ def _read_claude_md() -> str:
     """Read the CLAUDE.md file, or return empty string if not found"""
     claude_md = Path.cwd() / "CLAUDE.md"
     if claude_md.exists():
-        with open(claude_md, "r", encoding="utf-8") as f:
+        with open(_confine(claude_md), "r", encoding="utf-8") as f:
             return f.read()
     return ""
 
@@ -229,6 +280,36 @@ def work_on(path: str) -> Dict[str, Union[List[str], str]]:
     return {"files": ls("."), "notes": _read_claude_md()}
 
 
+def _run_ruff(args: list[str], paths: list[str]) -> Dict[str, Union[str, int]]:
+    """Run ruff on paths, return dict with 'output' and 'exit_code' keys"""
+    paths = [_confine(path) for path in paths or ["."]]
+
+    def run(args):
+        # "--" prevents paths from being interpreted as options
+        return subprocess.run(
+            [str(RUFF_PATH), *args, "--", *paths],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    try:
+        # Ruff follows symlinks to files that it finds in directories, so check
+        # what it would process. Files excluded only from linting can still be
+        # formatted, that's why we reset lint.exclude.
+        result = run(["check", "--show-files", "--config", "lint.exclude=[]"])
+        if result.returncode == 0:
+            for file in result.stdout.splitlines():
+                _confine(file)
+            result = run(args)
+    except FileNotFoundError:
+        return {
+            "output": "Error: ruff not found. Please install ruff package.",
+            "exit_code": -1,
+        }
+    return {"output": result.stdout + result.stderr, "exit_code": result.returncode}
+
+
 @mcp.tool()
 def ruff_check(paths: list[str]) -> Dict[str, Union[str, int]]:
     """Run ruff linter on specified files. Useful to check that nothing was broken.
@@ -236,19 +317,7 @@ def ruff_check(paths: list[str]) -> Dict[str, Union[str, int]]:
     :param paths: List of file paths to check
     :returns: Dict with 'output' and 'exit_code' keys
     """
-    try:
-        result = subprocess.run(
-            [str(RUFF_PATH), "check"] + paths,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        return {"output": result.stdout + result.stderr, "exit_code": result.returncode}
-    except FileNotFoundError:
-        return {
-            "output": "Error: ruff not found. Please install ruff package.",
-            "exit_code": -1,
-        }
+    return _run_ruff(["check"], paths)
 
 
 @mcp.tool()
@@ -258,22 +327,9 @@ def ruff_format(paths: list[str]) -> Dict[str, Union[str, int]]:
     :param paths: List of file paths to format
     :returns: Dict with 'output' and 'exit_code' keys
     """
-    try:
-        result = subprocess.run(
-            [str(RUFF_PATH), "format"] + paths,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        return {"output": result.stdout + result.stderr, "exit_code": result.returncode}
-    except FileNotFoundError:
-        return {
-            "output": "Error: ruff not found. Please install ruff package.",
-            "exit_code": -1,
-        }
+    return _run_ruff(["format"], paths)
 
 
-@mcp.tool()
 def shell_command(
     command: str, args: list[str] = None, cmdline: str = None, timeout: int = 30
 ) -> Dict[str, Union[str, int]]:
@@ -327,3 +383,7 @@ def shell_command(
             "stderr": f"Error executing command: {str(e)}",
             "exit_code": 1,
         }
+
+
+if ALLOW_SHELL:
+    mcp.tool()(shell_command)
