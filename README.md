@@ -3,6 +3,28 @@
 MCP server providing file system operations. Supports navigation, reading,
 writing, analyzing files and command execution.
 
+## Configuration
+
+The server is configured with environment variables:
+
+* `MCP_FS_ROOTS` (required) - Directories that the tools may access, separated
+  with `:` (`;` on Windows). Paths outside of these directories are rejected,
+  including those reached via `..` or symlinks. If it's not set, all file
+  operations are refused.
+* `MCP_FS_ALLOW_SHELL` - Set to `1` to enable `shell_command`. Off by default
+  because **shell commands are not confined to `MCP_FS_ROOTS`**.
+
+For example:
+
+```
+mcp install server.py -v MCP_FS_ROOTS=~/projects:~/notes
+```
+
+This limits what the tools can be asked to do, it's not an OS-level sandbox. In
+particular, `ruff_check` and `ruff_format` use the ruff configuration of the
+project, which can refer to paths outside of `MCP_FS_ROOTS` (e.g. `extend` or
+`cache-dir`).
+
 ## Tools
 
 ### File and Directory Operations
@@ -39,5 +61,7 @@ writing, analyzing files and command execution.
 * `ruff_format(paths)` - Format files using ruff
 
 ### Command Execution
+Only available if `MCP_FS_ALLOW_SHELL=1` is set (see Configuration).
+
 * `shell_command(command, args=None, cmdline=None, timeout=30)` - Run shell commands and capture their output
   > **⚠️ Security Warning**: This tool allows arbitrary command execution on the host system. Always inspect and validate commands before allowing them to run, especially if the input source is untrusted.
